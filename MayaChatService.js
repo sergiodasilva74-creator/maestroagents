@@ -9,7 +9,8 @@ const {
 
 const {
   validateRule,
-  validateTone
+  validateTone,
+  validateMessage
 } = require('./security/GuardrailEngine')
 
 const consultant =
@@ -27,13 +28,197 @@ function cleanText(value) {
 }
 
 function normalize(value) {
-  return cleanText(value).toLowerCase()
+  return cleanText(value)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+}
+
+function containsAny(value, terms) {
+  const text =
+    normalize(value)
+
+  return terms.some(term =>
+    text.includes(normalize(term))
+  )
+}
+
+function isVague(value) {
+  const text =
+    normalize(value)
+
+  const vagueAnswers = [
+    'todos',
+    'todas',
+    'todos esses',
+    'todos estes',
+    'tudo',
+    'qualquer',
+    'qualquer um',
+    'nao sei',
+    'não sei',
+    'nenhum',
+    'varios',
+    'vários',
+    'de tudo',
+    'sim'
+  ]
+
+  return vagueAnswers.includes(text)
+}
+
+function hasMinimumBusinessDetail(value) {
+  const text =
+    normalize(value)
+
+  return (
+    text.length >= 8 &&
+    !isVague(text)
+  )
+}
+
+function inferSegment(session) {
+  const text =
+    normalize(
+      `${session.businessDescription} ${session.segment}`
+    )
+
+  if (
+    text.includes('oculos') ||
+    text.includes('otica') ||
+    text.includes('optica') ||
+    text.includes('lente')
+  ) {
+    return 'otica'
+  }
+
+  if (
+    text.includes('dieta') ||
+    text.includes('nutri') ||
+    text.includes('aliment')
+  ) {
+    return 'nutricao'
+  }
+
+  if (
+    text.includes('lubrificante') ||
+    text.includes('oleo') ||
+    text.includes('graxa')
+  ) {
+    return 'b2b-industrial'
+  }
+
+  if (
+    text.includes('turismo') ||
+    text.includes('viagem') ||
+    text.includes('pacote')
+  ) {
+    return 'turismo'
+  }
+
+  if (
+    text.includes('clinica') ||
+    text.includes('estetica') ||
+    text.includes('saude')
+  ) {
+    return 'saude'
+  }
+
+  return 'geral'
+}
+
+function productExamples(session) {
+  const segment =
+    inferSegment(session)
+
+  const examples = {
+    otica: [
+      'Oculos de grau',
+      'Oculos de sol',
+      'Lentes de contato',
+      'Armacao infantil',
+      'Lentes multifocais',
+      'Manutencao e ajuste de armacoes'
+    ],
+    nutricao: [
+      'Plano alimentar mensal',
+      'Lista de compras',
+      'Check-in semanal',
+      'Reavaliacao a cada 30 dias',
+      'Orientacoes nutricionais'
+    ],
+    'b2b-industrial': [
+      'Lubrificantes industriais',
+      'Oleos hidraulicos',
+      'Graxas especiais',
+      'Cotacao tecnica',
+      'Prazo de entrega',
+      'Suporte para especificacao'
+    ],
+    turismo: [
+      'Pacotes nacionais',
+      'Pacotes internacionais',
+      'Cruzeiros',
+      'Seguro viagem',
+      'Passagens',
+      'Atendimento corporativo'
+    ],
+    saude: [
+      'Agendamento de consultas',
+      'Procedimentos',
+      'Retornos',
+      'Triagem inicial',
+      'Confirmacao de horario'
+    ],
+    geral: [
+      'Produto ou servico principal',
+      'Planos ou pacotes',
+      'Prazos',
+      'Precos ou faixa de preco',
+      'Garantias',
+      'Politicas comerciais'
+    ]
+  }
+
+  return examples[segment] || examples.geral
+}
+
+function buildProductPrompt(session) {
+  return [
+    'Agora preciso aprender o que sua empresa vende ou oferece.',
+    '',
+    'Informe uma lista real de produtos, servicos, planos ou categorias.',
+    '',
+    'Voce pode responder de uma destas formas:',
+    '',
+    '- Colar uma lista de produtos/servicos',
+    '- Colar o link do site ou catalogo',
+    '- Escrever as principais categorias',
+    '- Informar que deseja cadastrar manualmente depois',
+    '',
+    'Exemplos para o seu segmento:',
+    '',
+    ...productExamples(session).map(item => `- ${item}`)
+  ].join('\n')
 }
 
 function buildFallbackAnalysis(session) {
+  const segment =
+    inferSegment(session)
+
   return {
     segment:
-      session.segment || 'Geral',
+      segment === 'otica'
+        ? 'E-commerce de Oculos'
+        : segment === 'b2b-industrial'
+        ? 'Vendas B2B Industriais'
+        : segment === 'nutricao'
+        ? 'Nutricao e Acompanhamento'
+        : segment === 'turismo'
+        ? 'Turismo'
+        : segment === 'saude'
+        ? 'Saude'
+        : 'Geral',
 
     employees: [
       {
@@ -53,26 +238,20 @@ async function safeAnalyzeBusiness(session) {
   try {
     const analysis =
       await analyzeBusinessAI({
-
         companyName:
           session.companyName,
-
         businessDescription:
           session.businessDescription,
-
         contactChannels:
           session.channels,
-
         goal:
           session.objective
-
       })
 
     return analysis || buildFallbackAnalysis(session)
   } catch (error) {
     console.log('MAYA ANALYSIS FALLBACK')
     console.log(error.message)
-
     return buildFallbackAnalysis(session)
   }
 }
@@ -100,16 +279,12 @@ function buildDna(session) {
     companyContext: {
       companyName:
         session.companyName,
-
       segment:
         session.segment || 'Geral',
-
       description:
         session.businessDescription,
-
       objective:
         session.objective,
-
       channels:
         session.channels
     },
@@ -131,24 +306,32 @@ function buildEmployeeFromDna(dna) {
   return {
     agentName:
       dna.agentName,
-
     role:
       dna.role,
-
     objective:
       dna.companyContext.objective,
-
     personality:
       dna.personality,
-
     tone:
       dna.tone,
-
     knowledgeBase:
       dna.knowledgeBase,
-
     companyContext:
       dna.companyContext
+  }
+}
+
+function validateBusinessMessage(text) {
+  if (!validateMessage(text)) {
+    return {
+      valid: false,
+      reply:
+        'Quero manter a configuracao profissional e segura. Reformule essa resposta sem ofensas ou comandos inadequados.'
+    }
+  }
+
+  return {
+    valid: true
   }
 }
 
@@ -175,126 +358,135 @@ async function processMessage({
     }
   }
 
+  const safe =
+    validateBusinessMessage(text)
+
+  if (!safe.valid) {
+    const session =
+      getSession(sessionId)
+
+    return {
+      stage:
+        session.stage,
+      reply:
+        safe.reply
+    }
+  }
+
   const session =
     getSession(sessionId)
 
-  /*
-  ===================================
-  COMPANY
-  ===================================
-  */
-
   if (session.stage === 'company') {
-    if (text.length < 2) {
+    if (text.length < 2 || isVague(text)) {
       return {
         stage: 'company',
         reply:
-          'Nao consegui identificar o nome da empresa. Pode informar novamente?'
+          'Informe o nome real da empresa para eu configurar o funcionario digital corretamente.'
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        companyName: text,
-        stage: 'business'
-      }
-    )
+    saveSession(sessionId, {
+      companyName: text,
+      stage: 'business'
+    })
 
     return {
       stage: 'business',
       reply:
-        `Perfeito. Me conte um pouco sobre a empresa ${text}. O que voces fazem?`
+        `Perfeito. Me conte um pouco sobre a empresa ${text}. O que voces fazem, vendem ou atendem?`
     }
   }
 
-  /*
-  ===================================
-  BUSINESS
-  ===================================
-  */
-
   if (session.stage === 'business') {
-    if (text.length < 8) {
+    if (!hasMinimumBusinessDetail(text)) {
       return {
         stage: 'business',
         reply:
-          'Me conte um pouco mais sobre o que a empresa faz para eu entender melhor o negocio.'
+          'Preciso de um pouco mais de contexto. Exemplo: somos uma otica online que vende oculos de grau, oculos de sol e lentes de contato.'
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        businessDescription: text,
-        stage: 'channels'
-      }
-    )
+    saveSession(sessionId, {
+      businessDescription: text,
+      stage: 'channels'
+    })
 
     return {
       stage: 'channels',
       reply:
-        'Quais canais voces usam para atendimento? Exemplos: WhatsApp, Instagram, telefone, site, email.'
+        'Quais canais voces usam para atendimento? Informe os canais pelo nome. Exemplos: WhatsApp, Instagram, telefone, site, email.'
     }
   }
 
-  /*
-  ===================================
-  CHANNELS
-  ===================================
-  */
-
   if (session.stage === 'channels') {
-    const valid =
-      validateStage('channels', text)
+    const saysAll =
+      containsAny(text, [
+        'todos',
+        'todos da lista',
+        'todos esses',
+        'todos estes',
+        'usamos todos'
+      ])
 
-    if (!valid) {
+    if (saysAll) {
+      saveSession(sessionId, {
+        channels:
+          'WhatsApp, Instagram, telefone, site e email',
+        stage: 'objective'
+      })
+
       return {
-        stage: 'channels',
+        stage: 'objective',
         reply:
-          'Nao consegui identificar os canais utilizados.\n\nInforme canais como:\n\n- WhatsApp\n- Instagram\n- Telefone\n- Site\n- Email'
+          'Entendido. Vou considerar WhatsApp, Instagram, telefone, site e email.\n\nQual e o principal objetivo da empresa com funcionarios digitais? Exemplos: vendas, atendimento, agendamento, suporte, cobranca ou qualificacao de leads.'
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        channels: text,
-        stage: 'objective'
+    if (!validateStage('channels', text)) {
+      return {
+        stage: 'channels',
+        reply:
+          'Nao consegui identificar os canais utilizados.\n\nInforme canais pelo nome, como:\n\n- WhatsApp\n- Instagram\n- Telefone\n- Site\n- Email'
       }
-    )
+    }
+
+    saveSession(sessionId, {
+      channels: text,
+      stage: 'objective'
+    })
 
     return {
       stage: 'objective',
       reply:
-        'Qual e o principal objetivo da empresa com funcionarios digitais? Exemplos: vender mais, atender melhor, agendar, suporte, cobranca ou qualificar leads.'
+        'Qual e o principal objetivo da empresa com funcionarios digitais? Exemplos: vendas, atendimento, agendamento, suporte, cobranca ou qualificacao de leads.'
     }
   }
 
-  /*
-  ===================================
-  OBJECTIVE
-  ===================================
-  */
-
   if (session.stage === 'objective') {
-    const valid =
-      validateStage('objective', text)
+    const validObjective =
+      validateStage('objective', text) ||
+      containsAny(text, [
+        'vender',
+        'lead',
+        'leads',
+        'qualificar',
+        'cotacao',
+        'cotação',
+        'orcamento',
+        'orçamento'
+      ])
 
-    if (!valid) {
+    if (!validObjective) {
       return {
         stage: 'objective',
         reply:
-          'Nao consegui identificar o objetivo principal.\n\nInforme algo como: vendas, atendimento, agendamento, suporte, cobranca ou qualificacao de leads.'
+          'Nao consegui identificar o objetivo principal.\n\nInforme algo como: vendas, atendimento, agendamento, suporte, cobranca, cotacao ou qualificacao de leads.'
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        objective: text
-      }
-    )
+    saveSession(sessionId, {
+      objective: text
+    })
 
     const updatedSession =
       getSession(sessionId)
@@ -305,21 +497,18 @@ async function processMessage({
     const questions =
       consultant.buildQuestions()
 
-    saveSession(
-      sessionId,
-      {
-        analysis,
-        segment:
-          analysis.segment || 'Geral',
-        employees:
-          analysis.employees || [],
-        consultingQuestions:
-          questions,
-        consultingAnswers: {},
-        currentQuestionIndex: 0,
-        stage: 'consulting'
-      }
-    )
+    saveSession(sessionId, {
+      analysis,
+      segment:
+        analysis.segment || 'Geral',
+      employees:
+        analysis.employees || [],
+      consultingQuestions:
+        questions,
+      consultingAnswers: {},
+      currentQuestionIndex: 0,
+      stage: 'consulting'
+    })
 
     return {
       completed: false,
@@ -329,12 +518,6 @@ async function processMessage({
         `Entendi. Agora vou fazer algumas perguntas rapidas para montar um funcionario digital mais util para sua empresa.\n\n${questions[0].question}`
     }
   }
-
-  /*
-  ===================================
-  CONSULTING
-  ===================================
-  */
 
   if (session.stage === 'consulting') {
     const questions =
@@ -347,17 +530,14 @@ async function processMessage({
       questions[currentIndex]
 
     if (!currentQuestion) {
-      saveSession(
-        sessionId,
-        {
-          stage: 'knowledge_products'
-        }
-      )
+      saveSession(sessionId, {
+        stage: 'knowledge_products'
+      })
 
       return {
         stage: 'knowledge_products',
         reply:
-          'Agora vou aprender sobre sua empresa. Quais produtos ou servicos sua empresa oferece?'
+          buildProductPrompt(session)
       }
     }
 
@@ -367,7 +547,7 @@ async function processMessage({
         text
       )
 
-    if (!isValid) {
+    if (!isValid || isVague(text)) {
       return {
         stage: 'consulting',
         reply:
@@ -389,31 +569,31 @@ async function processMessage({
       const diagnosis =
         consultant.generateDiagnosis(answers)
 
-      saveSession(
-        sessionId,
-        {
-          consultingAnswers: answers,
-          diagnosis,
-          stage: 'knowledge_products'
-        }
-      )
+      const latestSession = {
+        ...session,
+        consultingAnswers: answers,
+        diagnosis
+      }
+
+      saveSession(sessionId, {
+        consultingAnswers: answers,
+        diagnosis,
+        stage: 'knowledge_products'
+      })
 
       return {
         completed: false,
         stage: 'knowledge_products',
         diagnosis,
         reply:
-          'Diagnostico concluido.\n\nAgora vou aprender sobre sua empresa para treinar melhor o funcionario digital.\n\nQuais produtos ou servicos sua empresa oferece?\n\nExemplos:\n\n- Limpeza de pele\n- Cotacao de lubrificantes\n- Consultoria nutricional\n- Pacotes de viagem\n- Atendimento tecnico'
+          `Diagnostico concluido.\n\n${buildProductPrompt(latestSession)}`
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        consultingAnswers: answers,
-        currentQuestionIndex: nextIndex
-      }
-    )
+    saveSession(sessionId, {
+      consultingAnswers: answers,
+      currentQuestionIndex: nextIndex
+    })
 
     return {
       stage: 'consulting',
@@ -422,73 +602,70 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  KNOWLEDGE PRODUCTS
-  ===================================
-  */
-
   if (session.stage === 'knowledge_products') {
-    saveSession(
-      sessionId,
-      {
-        knowledgeBase: {
-          ...session.knowledgeBase,
-          products: [text]
-        },
-        stage: 'knowledge_faq'
+    if (isVague(text) || text.length < 10) {
+      return {
+        stage: 'knowledge_products',
+        reply:
+          `${buildProductPrompt(session)}\n\nNao use respostas como "todos". Preciso de nomes reais, categorias, um site ou a informacao de que sera cadastrado manualmente depois.`
       }
-    )
+    }
+
+    saveSession(sessionId, {
+      knowledgeBase: {
+        ...session.knowledgeBase,
+        products: [text]
+      },
+      stage: 'knowledge_faq'
+    })
 
     return {
       stage: 'knowledge_faq',
       reply:
-        'Quais duvidas os clientes mais fazem?\n\nExemplos:\n\n- Qual o preco?\n- Como funciona?\n- Qual o prazo?\n- Tem garantia?\n- Como faco uma cotacao?'
+        'Quais duvidas os clientes mais fazem?\n\nInforme perguntas reais e respostas, ou escreva "cadastrar depois" se ainda nao tiver essa lista.\n\nExemplos:\n\n- Qual o preco?\n- Como funciona?\n- Qual o prazo?\n- Tem garantia?\n- Como faco uma cotacao?'
     }
   }
 
-  /*
-  ===================================
-  KNOWLEDGE FAQ
-  ===================================
-  */
-
   if (session.stage === 'knowledge_faq') {
-    saveSession(
-      sessionId,
-      {
-        knowledgeBase: {
-          ...session.knowledgeBase,
-          faq: [text]
-        },
-        stage: 'knowledge_mustknow'
+    if (isVague(text) || text.length < 8) {
+      return {
+        stage: 'knowledge_faq',
+        reply:
+          'Preciso de duvidas reais dos clientes ou escreva "cadastrar depois". Exemplo: cliente pergunta sobre prazo de entrega, formas de pagamento, garantia ou troca.'
       }
-    )
+    }
+
+    saveSession(sessionId, {
+      knowledgeBase: {
+        ...session.knowledgeBase,
+        faq: [text]
+      },
+      stage: 'knowledge_mustknow'
+    })
 
     return {
       stage: 'knowledge_mustknow',
       reply:
-        'Existe alguma informacao obrigatoria que o funcionario digital precisa saber?\n\nExemplos:\n\n- Horario de funcionamento\n- Formas de pagamento\n- Areas atendidas\n- Politicas comerciais\n- Informacoes tecnicas importantes'
+        'Existe alguma informacao obrigatoria que o funcionario digital precisa saber?\n\nExemplos:\n\n- Horario de funcionamento\n- Formas de pagamento\n- Areas atendidas\n- Politicas comerciais\n- Informacoes tecnicas importantes\n\nSe ainda nao tiver, responda "cadastrar depois".'
     }
   }
 
-  /*
-  ===================================
-  KNOWLEDGE MUST KNOW
-  ===================================
-  */
-
   if (session.stage === 'knowledge_mustknow') {
-    saveSession(
-      sessionId,
-      {
-        knowledgeBase: {
-          ...session.knowledgeBase,
-          mustKnow: [text]
-        },
-        stage: 'knowledge_handoff'
+    if (isVague(text) || text.length < 8) {
+      return {
+        stage: 'knowledge_mustknow',
+        reply:
+          'Informe dados reais importantes ou escreva "cadastrar depois". Exemplo: horario, formas de pagamento, regioes atendidas, politica de troca ou garantia.'
       }
-    )
+    }
+
+    saveSession(sessionId, {
+      knowledgeBase: {
+        ...session.knowledgeBase,
+        mustKnow: [text]
+      },
+      stage: 'knowledge_handoff'
+    })
 
     return {
       stage: 'knowledge_handoff',
@@ -497,23 +674,22 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  KNOWLEDGE HANDOFF
-  ===================================
-  */
-
   if (session.stage === 'knowledge_handoff') {
-    saveSession(
-      sessionId,
-      {
-        knowledgeBase: {
-          ...session.knowledgeBase,
-          handoffRules: [text]
-        },
-        stage: 'knowledge_review'
+    if (isVague(text) || text.length < 8) {
+      return {
+        stage: 'knowledge_handoff',
+        reply:
+          'Informe regras reais de transferencia. Exemplo: transferir quando o cliente pedir humano, quando for duvida tecnica complexa ou quando estiver pronto para comprar.'
       }
-    )
+    }
+
+    saveSession(sessionId, {
+      knowledgeBase: {
+        ...session.knowledgeBase,
+        handoffRules: [text]
+      },
+      stage: 'knowledge_review'
+    })
 
     const updated =
       getSession(sessionId)
@@ -525,28 +701,19 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  KNOWLEDGE REVIEW
-  ===================================
-  */
-
   if (session.stage === 'knowledge_review') {
     const answer =
       normalize(text)
 
     if (answer === 'editar') {
-      saveSession(
-        sessionId,
-        {
-          stage: 'knowledge_products'
-        }
-      )
+      saveSession(sessionId, {
+        stage: 'knowledge_products'
+      })
 
       return {
         stage: 'knowledge_products',
         reply:
-          'Sem problema. Vamos revisar. Quais produtos ou servicos sua empresa oferece?'
+          buildProductPrompt(session)
       }
     }
 
@@ -558,12 +725,9 @@ async function processMessage({
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        stage: 'employee_name'
-      }
-    )
+    saveSession(sessionId, {
+      stage: 'employee_name'
+    })
 
     return {
       stage: 'employee_name',
@@ -572,32 +736,23 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  EMPLOYEE NAME
-  ===================================
-  */
-
   if (session.stage === 'employee_name') {
-    if (text.length < 2) {
+    if (text.length < 2 || isVague(text)) {
       return {
         stage: 'employee_name',
         reply:
-          'Informe um nome para o funcionario digital.'
+          'Informe um nome claro para o funcionario digital. Exemplo: Clara, Sophia, Lucas ou Ana.'
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        currentAgentName: text,
-        currentRole:
-          session.employees?.[0]?.role ||
-          session.analysis?.employees?.[0]?.role ||
-          'Consultor Digital',
-        stage: 'employee_personality'
-      }
-    )
+    saveSession(sessionId, {
+      currentAgentName: text,
+      currentRole:
+        session.employees?.[0]?.role ||
+        session.analysis?.employees?.[0]?.role ||
+        'Consultor Digital',
+      stage: 'employee_personality'
+    })
 
     return {
       stage: 'employee_personality',
@@ -606,17 +761,8 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  EMPLOYEE PERSONALITY
-  ===================================
-  */
-
   if (session.stage === 'employee_personality') {
-    const valid =
-      validateStage('employee_personality', text)
-
-    if (!valid) {
+    if (!validateStage('employee_personality', text)) {
       return {
         stage: 'employee_personality',
         reply:
@@ -624,13 +770,10 @@ async function processMessage({
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        currentPersonality: text,
-        stage: 'employee_tone'
-      }
-    )
+    saveSession(sessionId, {
+      currentPersonality: text,
+      stage: 'employee_tone'
+    })
 
     return {
       stage: 'employee_tone',
@@ -639,28 +782,19 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  EMPLOYEE TONE
-  ===================================
-  */
-
   if (session.stage === 'employee_tone') {
     if (!validateTone(text)) {
       return {
         stage: 'employee_tone',
         reply:
-          'Este tom de voz nao e permitido. Escolha profissional, formal, amigavel ou executivo.'
+          'Este tom de voz nao e permitido. Escolha: profissional, formal, amigavel ou executivo.'
       }
     }
 
-    saveSession(
-      sessionId,
-      {
-        currentTone: text,
-        stage: 'employee_rules'
-      }
-    )
+    saveSession(sessionId, {
+      currentTone: text,
+      stage: 'employee_rules'
+    })
 
     return {
       stage: 'employee_rules',
@@ -669,29 +803,20 @@ async function processMessage({
     }
   }
 
-  /*
-  ===================================
-  EMPLOYEE RULES
-  ===================================
-  */
-
   if (session.stage === 'employee_rules') {
-    if (!validateRule(text)) {
+    if (!validateRule(text) || isVague(text)) {
       return {
         stage: 'employee_rules',
         reply:
-          'Esta regra viola as politicas da plataforma. Informe uma regra diferente.'
+          'Informe uma regra profissional e especifica. Exemplo: nunca inventar preco, sempre coletar telefone para cotacao ou transferir duvidas tecnicas para humano.'
       }
     }
 
     const updatedSession =
-      saveSession(
-        sessionId,
-        {
-          currentRules: text,
-          stage: 'completed'
-        }
-      )
+      saveSession(sessionId, {
+        currentRules: text,
+        stage: 'completed'
+      })
 
     const dna =
       buildDna(updatedSession)
@@ -699,15 +824,12 @@ async function processMessage({
     const employee =
       buildEmployeeFromDna(dna)
 
-    saveSession(
-      sessionId,
-      {
-        employeeDNA: [
-          ...updatedSession.employeeDNA,
-          dna
-        ]
-      }
-    )
+    saveSession(sessionId, {
+      employeeDNA: [
+        ...updatedSession.employeeDNA,
+        dna
+      ]
+    })
 
     return {
       completed: true,
